@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Car Hologram (Three.js + MediaPipe)</title>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.js"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000000; }
+        #webcam-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            visibility: hidden; 
+            z-index: -1;
+        }
+        #instructions {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: #00ffff;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 10px;
+            border-radius: 5px;
+            font-family: monospace;
+            z-index: 10;
+        }
+        #status {
+            color: #ffaa00;
+            margin-top: 5px;
+        }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <div id="webcam-container">
+        <video id="webcam" autoplay playsinline></video>
+    </div>
+
+    <div id="instructions">
+        <h2>Car Hologram Status:</h2>
+        <div id="status">Initializing...</div>
+        <p>
+            **Controls:**<br>
+            - **Move Hand Left/Right:** Rotates the Car Hologram (Yaw).<br>
+            - **Pinch (Thumb+Index):** Triggers **Explode View** (separates components).<br>
+            - **Open Hand:** Reverts to the unified model.
+        </p>
+    </div>
+
+    <script>
+        // --- 1. GLOBALS & INITIALIZATION ---
+        
+        let scene, camera, renderer;
+        let particleSystem;
+        let templateData = null; 
+        let isMediaPipeReady = false;
+        
+        let handPositionX = 0; 
+        let pinchStrength = 0; 
+        const PARTICLE_COUNT = 50000; // Increased particle count for detail
+
+        // MediaPipe setup
+        const { HandLandmarker, FilesetResolver } = window.vision;
+        let handLandmarker;
+        let lastVideoTime = -1;
+
+        // --- 2. TEMPLATE DEFINITION (The Car Model) ---
+        
+        // Function to generate particle positions simulating a simplified car shape
+        function createCarModel() {
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const count = PARTICLE_COUNT;
+            
+            // Define the bounding box of the car components (simplified for particle scattering)
+            const components = [
+                // 1. Body (main box)
+                { id: 1, x: 0, y: 0.5, z: 0, w: 3.5, h: 0.8, d: 1.5, ratio: 0.5 },
+                // 2. Cabin/Roof
+                { id: 2, x: 0.5, y: 1.2, z: 0, w: 2.0, h: 0.5, d: 1.2, ratio: 0.3 },
+                // 3. Wheels (front left)
+                { id: 3, x: 1.4, y: 0.3, z: 0.7, w: 0.3, h: 0.3, d: 0.3, ratio: 0.05 },
+                // 4. Wheels (front right)
+                { id: 4, x: 1.4, y: 0.3, z: -0.7, w: 0.3, h: 0.3, d: 0.3, ratio: 0.05 },
+                // ... (simplified, only using 4 components)
+            ];
+
+            let particleIndex = 0;
+            
+            for (const comp of components) {
+                const numParticles = Math.floor(count * comp.ratio);
+                
+                for (let i = 0; i < numParticles && particleIndex < count; i++) {
+                    const i3 = particleIndex * 3;
+                    
+                    // Scatter particles within the component's bounding box
+                    positions[i3] = comp.x + (Math.random() - 0.5) * comp.w;
+                    positions[i3 + 1] = comp.y + (Math.random() - 0.5) * comp.h;
+                    positions[i3 + 2] = comp.z + (Math.random() - 0.5) * comp.d;
+                    
+                    particleIndex++;
+                }
+            }
+            
+            // Ensure the remaining positions are filled (or truncated)
+            if (particleIndex < count) {
+                console.warn(`Generated only ${particleIndex} particles out of ${count}`);
+            }
+
+            return { positions: positions.slice(0, particleIndex * 3), name: 'car_model', componentData: components };
+        }
+
+        // --- 3. THREE.JS SCENE SETUP & PARTICLE INIT ---
+        
+        function initThreeJS() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            document.body.appendChild(renderer.domElement);
+
+            camera.position.set(0, 2, 5); // View from above and back
+            
+            initParticleSystem('car_model');
+
+            window.addEventListener('resize', onWindowResize);
+            animate();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function initParticleSystem(templateName) {
+            if (particleSystem) {
+                scene.remove(particleSystem);
+                particleSystem.geometry.dispose();
+                particleSystem.material.dispose();
+            }
+
+            templateData = createCarModel(); // Always use car model for this project
+            
+            const geometry = new THREE.BufferGeometry();
+            const positions = templateData.positions.slice(0); 
+            const colors = new Float32Array(positions.length);
+            
+            // Set initial colors (vibrant blue/cyan)
+            const color = new THREE.Color(0x00ffff);
+            for (let i = 0; i < positions.length / 3; i++) {
+                const i3 = i * 3;
+                colors[i3] = color.r;
+                colors[i3 + 1] = color.g;
+                colors[i3 + 2] = color.b;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('initialPosition', new THREE.BufferAttribute(templateData.positions, 3)); 
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            
+            const material = new THREE.PointsMaterial({
+                size: 0.05, 
+                vertexColors: true, 
+                blending: THREE.AdditiveBlending, 
+                transparent: true,
+                depthTest: false,
+            });
+            
+            particleSystem = new THREE.Points(geometry, material);
+            scene.add(particleSystem);
+            document.getElementById('status').textContent = `Template: CAR_MODEL (Active)`;
+        }
+
+
+        // --- 4. PARTICLE BEHAVIOR & GESTURE MAPPING ---
+
+        function updateParticleBehavior() {
+            if (!particleSystem) return;
+
+            const positions = particleSystem.geometry.attributes.position.array;
+            const initialPositions = particleSystem.geometry.attributes.initialPosition.array;
+            const colors = particleSystem.geometry.attributes.color.array;
+            const count = positions.length / 3;
+            const time = Date.now() * 0.001;
+            
+            // 1. Explode View Control (Pinch)
+            // The explodestrength increases from 0 (open hand) to 1 (full pinch)
+            const explodeStrength = pinchStrength; 
+            
+            // 2. Global Rotation (Hand X Position controls Yaw)
+            particleSystem.rotation.y = handPositionX * Math.PI + time * 0.1; // Slow constant spin + hand control
+
+            // Color Shift: Cyan -> Orange/Red when exploded
+            const hue = THREE.MathUtils.lerp(0.58, 0.05, explodeStrength); 
+            const tempColor = new THREE.Color();
+
+            // Note: This logic for exploding is simplified; a real model would require component IDs for each particle.
+            // Here, we use a simple distance from the center to approximate an explode effect.
+            const modelCenter = new THREE.Vector3(0, 0.75, 0); // Approximate center of the car
+
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                
+                let x = initialPositions[i3];
+                let y = initialPositions[i3 + 1];
+                let z = initialPositions[i3 + 2];
+
+                const initialPos = new THREE.Vector3(x, y, z);
+                
+                // --- Explode Vector Calculation ---
+                // Vector from center to the particle
+                const explodeVector = initialPos.clone().sub(modelCenter);
+                
+                // Apply explosion: move the particle along the vector from the center
+                x += explodeVector.x * explodeStrength * 0.5;
+                y += explodeVector.y * explodeStrength * 0.5;
+                z += explodeVector.z * explodeStrength * 0.5;
+
+                // --- Swirling Animation ---
+                // Add a slight vortex/swirl effect to the final position
+                const swirlFactor = 0.02 * (1 - explodeStrength); // Reduce swirl during explosion
+                x += Math.sin(time * 5 + y * 10) * swirlFactor;
+                z += Math.cos(time * 5 + x * 10) * swirlFactor;
+
+
+                positions[i3] = x;
+                positions[i3 + 1] = y;
+                positions[i3 + 2] = z;
+
+                // Apply dynamic color shift and pulsing brightness
+                tempColor.setHSL(hue, 1.0, 0.5 + Math.sin(time * 0.5 + i * 0.05) * 0.2);
+                
+                colors[i3] = tempColor.r;
+                colors[i3 + 1] = tempColor.g;
+                colors[i3 + 2] = tempColor.b;
+            }
+            
+            particleSystem.geometry.attributes.position.needsUpdate = true;
+            particleSystem.geometry.attributes.color.needsUpdate = true;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (isMediaPipeReady) {
+                predictWebcam();
+            }
+
+            updateParticleBehavior();
+            renderer.render(scene, camera);
+        }
+
+
+        // --- 5. MEDIAPIPE HAND TRACKING INTEGRATION (Unchanged from previous) ---
+
+        async function initMediaPipe() {
+            const filesetResolver = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+            );
+            handLandmarker = await HandLandmarker.create(filesetResolver, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+            document.getElementById('status').textContent = 'Loading Camera...';
+            enableCam();
+        }
+
+        async function enableCam() {
+            const webcamElement = document.getElementById('webcam');
+            const constraints = { video: true };
+            
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                webcamElement.srcObject = stream;
+                webcamElement.addEventListener("loadeddata", () => {
+                    isMediaPipeReady = true;
+                    document.getElementById('status').textContent = 'Ready. Show hand to webcam.';
+                });
+            } catch (error) {
+                document.getElementById('status').textContent = `ERROR: Camera access denied or blocked.`;
+                console.error("Camera access error:", error);
+            }
+        }
+
+        function predictWebcam() {
+            const webcamElement = document.getElementById('webcam');
+            if (webcamElement.readyState < 2) return; 
+
+            let startTimeMs = performance.now();
+            
+            if (lastVideoTime !== webcamElement.currentTime) {
+                lastVideoTime = webcamElement.currentTime;
+
+                const results = handLandmarker.detectForVideo(webcamElement, startTimeMs);
+
+                if (results.landmarks && results.landmarks.length > 0) {
+                    processHandData(results.landmarks[0]);
+                } else {
+                    // Smoothly revert control state if hand is lost
+                    pinchStrength = THREE.MathUtils.lerp(pinchStrength, 0, 0.05);
+                    handPositionX = THREE.MathUtils.lerp(handPositionX, 0, 0.05);
+                    if (document.getElementById('status').textContent.includes('Active')) {
+                        document.getElementById('status').textContent = 'Searching for hand...';
+                    }
+                }
+            }
+        }
+
+        function processHandData(landmarks) {
+            // 1. Scene Position (Wrist, landmark 0)
+            const wrist = landmarks[0];
+            handPositionX = -(wrist.x - 0.5) * 2; 
+
+            // 2. Pinch Strength (distance between Thumb Tip (4) and Index Tip (8))
+            const thumb = landmarks[4];
+            const index = landmarks[8];
+
+            const distance = Math.sqrt(
+                (thumb.x - index.x) ** 2 + 
+                (thumb.y - index.y) ** 2
+            );
+            
+            const openMax = 0.15;
+            const pinchMin = 0.05;
+            let rawPinch = 1 - ((distance - pinchMin) / (openMax - pinchMin));
+            pinchStrength = THREE.MathUtils.lerp(pinchStrength, THREE.MathUtils.clamp(rawPinch, 0, 1), 0.15);
+        }
+
+
+        // --- 6. START APPLICATION ---
+        
+        window.onload = () => {
+            initThreeJS();
+            initMediaPipe();
+        };
+
+    </script>
+</body>
+</html>
